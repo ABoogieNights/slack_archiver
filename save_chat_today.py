@@ -220,6 +220,9 @@ def main():
     # Folder based on Japanese date
     today_jst_str = datetime.now(JST).strftime("%Y-%m-%d")
 
+    outer_archive_folder = f"archive"
+    os.makedirs(outer_archive_folder, exist_ok=True)
+
     archive_folder = f"archive-{today_jst_str}"
     os.makedirs(archive_folder, exist_ok=True)
 
@@ -238,6 +241,7 @@ def main():
         ]
 
         filename = f"{archive_folder}/{channel_name}-{today_jst_str}.json"
+        filename = outer_archive_folder + "/" + filename
         save_json(filename, transformed)
 
         print(f"Saved {len(transformed)} messages → {filename}")

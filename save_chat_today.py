@@ -1,11 +1,14 @@
+#!/bin/env python3
+
 import os
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+
 import requests
 from dotenv import load_dotenv
 
-# Load environment variables from .env
+# Load .env
 load_dotenv()
 
 TOKEN = os.environ.get("SLACK_BOT_TOKEN")
@@ -14,13 +17,60 @@ if not TOKEN:
 
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
-# Slack uses UTC timestamps
+# --- Timezones ---
 UTC = timezone.utc
-today_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+JST = timezone(timedelta(hours=9))
+
+today_start_utc = (
+    datetime.now(JST)
+    .replace(hour=0, minute=0, second=0, microsecond=0)
+    .astimezone(UTC)
+    .timestamp()
+)
+
+# ----------------------------------------------------
+#   LOAD ALL USERS (1 REQUEST)
+# ----------------------------------------------------
+username_map = {}
 
 
+def load_all_usernames():
+    cursor = None
+    global username_map
+
+    while True:
+        params = {"limit": 200}
+        if cursor:
+            params["cursor"] = cursor
+
+        r = requests.get(
+            "https://slack.com/api/users.list", headers=HEADERS, params=params
+        )
+        data = r.json()
+
+        if not data.get("ok"):
+            print("Error fetching users:", data)
+            return
+
+        for member in data.get("members", []):
+            user_id = member["id"]
+            profile = member.get("profile", {})
+            display = (
+                profile.get("display_name")
+                or profile.get("real_name")
+                or user_id
+            )
+            username_map[user_id] = display
+
+        cursor = data.get("response_metadata", {}).get("next_cursor", "")
+        if not cursor:
+            break
+
+
+# ----------------------------------------------------
+#   CHANNEL LIST
+# ----------------------------------------------------
 def get_public_channels():
-    """Return a list of (channel_id, channel_name) for public channels."""
     channels = []
     cursor = None
 
@@ -32,12 +82,12 @@ def get_public_channels():
         r = requests.get(
             "https://slack.com/api/conversations.list",
             headers=HEADERS,
-            params=params
+            params=params,
         )
-
         data = r.json()
+
         if not data.get("ok"):
-            print("Error:", data)
+            print("Error fetching channels:", data)
             break
 
         for ch in data["channels"]:
@@ -51,16 +101,18 @@ def get_public_channels():
     return channels
 
 
+# ----------------------------------------------------
+#   FETCH TODAY'S MESSAGES
+# ----------------------------------------------------
 def fetch_today_messages(channel_id):
-    """Fetch only messages from today."""
     messages = []
     cursor = None
 
     while True:
         params = {
             "channel": channel_id,
-            "oldest": today_start,
-            "limit": 200
+            "oldest": today_start_utc,
+            "limit": 200,
         }
         if cursor:
             params["cursor"] = cursor
@@ -68,7 +120,7 @@ def fetch_today_messages(channel_id):
         r = requests.get(
             "https://slack.com/api/conversations.history",
             headers=HEADERS,
-            params=params
+            params=params,
         )
         data = r.json()
 
@@ -76,46 +128,122 @@ def fetch_today_messages(channel_id):
             print("Error:", data)
             break
 
-        msgs = data.get("messages", [])
-        messages.extend(msgs)
+        messages.extend(data.get("messages", []))
 
         cursor = data.get("response_metadata", {}).get("next_cursor", "")
         if not cursor:
             break
 
-        time.sleep(0.4)
+        time.sleep(0.3)
 
     return messages
 
 
+# ----------------------------------------------------
+#   FILE DOWNLOAD LOGIC
+# ----------------------------------------------------
+def download_file(url, save_path):
+    """Download Slack private file using bot token"""
+    r = requests.get(url, headers=HEADERS, stream=True)
+
+    if r.status_code != 200:
+        print(f"Failed downloading file: {url}")
+        return False
+
+    with open(save_path, "wb") as f:
+        for chunk in r.iter_content(chunk_size=8192):
+            if chunk:
+                f.write(chunk)
+
+    return True
+
+
+# ----------------------------------------------------
+#   TRANSFORM TO CUSTOM JSON
+# ----------------------------------------------------
+def transform_message(msg, attached_folder):
+    user_id = msg.get("user")
+    username = username_map.get(user_id, user_id)
+
+    ts = float(msg.get("ts", 0))
+
+    # Convert UTC → JST
+    send_time_jst = datetime.fromtimestamp(ts, UTC).astimezone(JST)
+    send_time_str = send_time_jst.strftime("%Y-%m-%d %H:%M:%S JST")
+
+    file_link = None
+    saved_filename = None
+
+    # ---------- Download attached file ----------
+    if "files" in msg:
+        first = msg["files"][0]
+        file_link = first.get("url_private_download")
+        original_name = first.get("name", "file")
+
+        # make filename safe
+        safe_name = original_name.replace("/", "_").replace(" ", "_")
+
+        saved_filename = f"{msg['ts']}_{safe_name}"
+        save_path = os.path.join(attached_folder, saved_filename)
+
+        if file_link:
+            print(f"  Downloading file: {saved_filename}")
+            download_file(file_link, save_path)
+
+    return {
+        "user-name": username,
+        "send-time": send_time_str,
+        "content-text": msg.get("text", ""),
+        "file-download-link": file_link,
+        "saved-file": saved_filename,
+    }
+
+
+# ----------------------------------------------------
+#   SAVE JSON
+# ----------------------------------------------------
 def save_json(filename, data):
     with open(filename, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
+# ----------------------------------------------------
+#   MAIN
+# ----------------------------------------------------
 def main():
+    print("Loading all usernames (1 request)...")
+    load_all_usernames()
+
+    print("Fetching channel list...")
     channels = get_public_channels()
 
-    print("Public channels:")
-    for cid, name in channels:
-        print(f" - {name} ({cid})")
+    # Folder based on Japanese date
+    today_jst_str = datetime.now(JST).strftime("%Y-%m-%d")
 
-    print("\nFetching today's messages...\n")
+    archive_folder = f"archive-{today_jst_str}"
+    os.makedirs(archive_folder, exist_ok=True)
+
+    attached_folder = os.path.join(archive_folder, "attached-files")
+    os.makedirs(attached_folder, exist_ok=True)
 
     for channel_id, channel_name in channels:
-        msgs = fetch_today_messages(channel_id)
+        print(f"\nFetching today’s messages from {channel_name}...")
+        raw_msgs = fetch_today_messages(channel_id)
 
-        if not msgs:  # only save if there are messages today
+        if not raw_msgs:
             continue
 
-        filename = f"{channel_name}-{datetime.now().strftime('%Y-%m-%d')}.json"
-        save_json(filename, msgs)
+        transformed = [
+            transform_message(m, attached_folder) for m in raw_msgs
+        ]
 
-        print(f"Saved {len(msgs)} messages → {filename}")
+        filename = f"{archive_folder}/{channel_name}-{today_jst_str}.json"
+        save_json(filename, transformed)
 
-    print("\nDone! Today's messages saved.\n")
+        print(f"Saved {len(transformed)} messages → {filename}")
+
+    print("\nDone.")
 
 
 if __name__ == "__main__":
     main()
-

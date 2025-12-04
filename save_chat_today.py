@@ -4,20 +4,22 @@ import os
 import json
 import time
 from datetime import datetime, timezone, timedelta
-
 import requests
 from dotenv import load_dotenv
 
-# Load .env
+# -----------------------------
+# Load environment variables
+# -----------------------------
 load_dotenv()
-
 TOKEN = os.environ.get("SLACK_BOT_TOKEN")
 if not TOKEN:
     raise ValueError("SLACK_BOT_TOKEN not found in .env file")
 
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
-# --- Timezones ---
+# -----------------------------
+# Timezones
+# -----------------------------
 UTC = timezone.utc
 JST = timezone(timedelta(hours=9))
 
@@ -28,11 +30,10 @@ today_start_utc = (
     .timestamp()
 )
 
-# ----------------------------------------------------
-#   LOAD ALL USERS (1 REQUEST)
-# ----------------------------------------------------
+# -----------------------------
+# Load all users once
+# -----------------------------
 username_map = {}
-
 
 def load_all_usernames():
     cursor = None
@@ -47,7 +48,6 @@ def load_all_usernames():
             "https://slack.com/api/users.list", headers=HEADERS, params=params
         )
         data = r.json()
-
         if not data.get("ok"):
             print("Error fetching users:", data)
             return
@@ -55,21 +55,16 @@ def load_all_usernames():
         for member in data.get("members", []):
             user_id = member["id"]
             profile = member.get("profile", {})
-            display = (
-                profile.get("display_name")
-                or profile.get("real_name")
-                or user_id
-            )
+            display = profile.get("display_name") or profile.get("real_name") or user_id
             username_map[user_id] = display
 
         cursor = data.get("response_metadata", {}).get("next_cursor", "")
         if not cursor:
             break
 
-
-# ----------------------------------------------------
-#   CHANNEL LIST
-# ----------------------------------------------------
+# -----------------------------
+# List public channels
+# -----------------------------
 def get_public_channels():
     channels = []
     cursor = None
@@ -85,7 +80,6 @@ def get_public_channels():
             params=params,
         )
         data = r.json()
-
         if not data.get("ok"):
             print("Error fetching channels:", data)
             break
@@ -100,10 +94,9 @@ def get_public_channels():
 
     return channels
 
-
-# ----------------------------------------------------
-#   FETCH TODAY'S MESSAGES
-# ----------------------------------------------------
+# -----------------------------
+# Fetch today's messages
+# -----------------------------
 def fetch_today_messages(channel_id):
     messages = []
     cursor = None
@@ -123,13 +116,11 @@ def fetch_today_messages(channel_id):
             params=params,
         )
         data = r.json()
-
         if not data.get("ok"):
             print("Error:", data)
             break
 
         messages.extend(data.get("messages", []))
-
         cursor = data.get("response_metadata", {}).get("next_cursor", "")
         if not cursor:
             break
@@ -138,51 +129,68 @@ def fetch_today_messages(channel_id):
 
     return messages
 
+# -----------------------------
+# Download attached file
+# -----------------------------
+def download_file(file_url, save_path):
+    """
+    Download a Slack file using the bot token.
 
-# ----------------------------------------------------
-#   FILE DOWNLOAD LOGIC
-# ----------------------------------------------------
-def download_file(url, save_path):
-    """Download Slack private file using bot token"""
-    r = requests.get(url, headers=HEADERS, stream=True)
+    Parameters:
+        file_url (str): The `url_private_download` from Slack message JSON.
+        save_path (str): Where to save the file locally.
 
-    if r.status_code != 200:
-        print(f"Failed downloading file: {url}")
+    Returns:
+        bool: True if download succeeded, False otherwise.
+    """
+    if not file_url:
+        print("No file URL provided.")
         return False
 
-    with open(save_path, "wb") as f:
-        for chunk in r.iter_content(chunk_size=8192):
-            if chunk:
-                f.write(chunk)
+    try:
+        # Use bot token to access private file
+        with requests.get(file_url, headers={"Authorization": f"Bearer {TOKEN}"}, stream=True) as r:
+            if r.status_code != 200:
+                print(f"Failed downloading file ({r.status_code}): {file_url}")
+                return False
 
-    return True
+            # Ensure parent folder exists
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+            with open(save_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+
+        print(f"Downloaded file → {save_path}")
+        return True
+
+    except Exception as e:
+        print(f"Error downloading file: {e}")
+        return False
 
 
-# ----------------------------------------------------
-#   TRANSFORM TO CUSTOM JSON
-# ----------------------------------------------------
+
+# -----------------------------
+# Transform Slack message → custom schema
+# -----------------------------
 def transform_message(msg, attached_folder):
     user_id = msg.get("user")
     username = username_map.get(user_id, user_id)
 
     ts = float(msg.get("ts", 0))
-
-    # Convert UTC → JST
     send_time_jst = datetime.fromtimestamp(ts, UTC).astimezone(JST)
     send_time_str = send_time_jst.strftime("%Y-%m-%d %H:%M:%S JST")
 
     file_link = None
     saved_filename = None
 
-    # ---------- Download attached file ----------
+    # Download first attached file if exists
     if "files" in msg:
         first = msg["files"][0]
         file_link = first.get("url_private_download")
         original_name = first.get("name", "file")
-
-        # make filename safe
         safe_name = original_name.replace("/", "_").replace(" ", "_")
-
         saved_filename = f"{msg['ts']}_{safe_name}"
         save_path = os.path.join(attached_folder, saved_filename)
 
@@ -198,18 +206,16 @@ def transform_message(msg, attached_folder):
         "saved-file": saved_filename,
     }
 
-
-# ----------------------------------------------------
-#   SAVE JSON
-# ----------------------------------------------------
+# -----------------------------
+# Save JSON
+# -----------------------------
 def save_json(filename, data):
     with open(filename, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
-
-# ----------------------------------------------------
-#   MAIN
-# ----------------------------------------------------
+# -----------------------------
+# Main
+# -----------------------------
 def main():
     print("Loading all usernames (1 request)...")
     load_all_usernames()
@@ -217,13 +223,12 @@ def main():
     print("Fetching channel list...")
     channels = get_public_channels()
 
-    # Folder based on Japanese date
+    # Archive folders
     today_jst_str = datetime.now(JST).strftime("%Y-%m-%d")
-
-    outer_archive_folder = f"archive"
+    outer_archive_folder = "archive"
     os.makedirs(outer_archive_folder, exist_ok=True)
 
-    archive_folder = f"archive-{today_jst_str}"
+    archive_folder = os.path.join(outer_archive_folder, f"archive-{today_jst_str}")
     os.makedirs(archive_folder, exist_ok=True)
 
     attached_folder = os.path.join(archive_folder, "attached-files")
@@ -236,18 +241,14 @@ def main():
         if not raw_msgs:
             continue
 
-        transformed = [
-            transform_message(m, attached_folder) for m in raw_msgs
-        ]
+        transformed = [transform_message(m, attached_folder) for m in raw_msgs]
 
-        filename = f"{archive_folder}/{channel_name}-{today_jst_str}.json"
-        filename = outer_archive_folder + "/" + filename
+        filename = os.path.join(archive_folder, f"{channel_name}-{today_jst_str}.json")
         save_json(filename, transformed)
 
         print(f"Saved {len(transformed)} messages → {filename}")
 
     print("\nDone.")
-
 
 if __name__ == "__main__":
     main()
